@@ -1,6 +1,9 @@
 data "aws_caller_identity" "current" {}
 
 data "aws_iam_policy_document" "kms_policy" {
+  # checkov:skip=CKV_AWS_109:KMS resource-based key policies require resources=["*"] to refer to the key itself.
+  # checkov:skip=CKV_AWS_111:KMS resource-based key policies require resources=["*"] to refer to the key itself.
+  # checkov:skip=CKV_AWS_356:KMS resource-based key policies require resources=["*"] to refer to the key itself.
   statement {
     sid    = "AllowAccountRootAdministration"
     effect = "Allow"

@@ -1,0 +1,269 @@
+name: Terraform & Container DevSecOps Pipeline
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+  security-events: write
+
+env:
+  TF_WORKING_DIR: terraform
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  IMAGE_NAME: devsecops-demo-processor
+
+jobs:
+  # ----------------------------------------------------------------------------
+  # 1. IaC Security Scan — Checkov on Terraform
+  # ----------------------------------------------------------------------------
+  checkov-iac-scan:
+    name: Checkov (Terraform Security Scan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Checkov on Terraform code
+        id: checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: ${{ env.TF_WORKING_DIR }}
+          framework: terraform
+          output_format: cli,sarif
+          output_file_path: console,checkov-results.sarif
+          compact: true
+          soft_fail: false
+
+      - name: Upload Checkov SARIF report
+        if: always() && hashFiles('checkov-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: checkov-results.sarif
+          category: checkov-terraform
+
+  # ----------------------------------------------------------------------------
+  # 2. Container Security Scan — Trivy on Docker Image (fails on HIGH/CRITICAL)
+  # ----------------------------------------------------------------------------
+  trivy-container-scan:
+    name: Trivy (Docker Image Security Scan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Lambda Docker image
+        run: |
+          docker build -t ${{ env.IMAGE_NAME }}:${{ github.sha }} ./app
+
+      - name: Run Trivy vulnerability scan (fail on HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          format: table
+          exit-code: '1'
+          ignore-unfixed: false
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+
+      - name: Generate Trivy SARIF report
+        if: always()
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: HIGH,CRITICAL
+
+      - name: Upload Trivy SARIF report
+        if: always() && hashFiles('trivy-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-container
+
+  # ----------------------------------------------------------------------------
+  # 3. Terraform Validate & Pull Request Plan
+  # ----------------------------------------------------------------------------
+  terraform-plan:
+    name: Terraform Validate & Plan
+    runs-on: ubuntu-latest
+    needs: [checkov-iac-scan, trivy-container-scan]
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Terraform Format Check
+        id: fmt
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init (Offline Validation)
+        id: init_offline
+        if: vars.AWS_ROLE_ARN == ''
+        run: terraform init -backend=false
+
+      - name: Configure AWS Credentials (OIDC)
+        if: vars.AWS_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform Init
+        id: init
+        if: vars.AWS_ROLE_ARN != ''
+        run: terraform init
+
+      - name: Terraform Validate
+        id: validate
+        run: terraform validate -no-color
+
+      - name: Terraform Plan
+        id: plan
+        if: github.event_name == 'pull_request' && vars.AWS_ROLE_ARN != ''
+        run: terraform plan -no-color -input=false -var="image_tag=${{ github.sha }}" -out=tfplan
+        continue-on-error: true
+
+      - name: Comment Terraform Plan on Pull Request
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        env:
+          PLAN: ${{ steps.plan.outputs.stdout }}
+          HAS_AWS: ${{ vars.AWS_ROLE_ARN != '' }}
+        with:
+          script: |
+            const hasAws = process.env.HAS_AWS === 'true';
+            const planOutput = process.env.PLAN || '';
+            const maxLen = 60000;
+            const truncatedPlan = planOutput.length > maxLen
+              ? planOutput.slice(0, maxLen) + '\n... (truncated)'
+              : planOutput;
+
+            const body = hasAws
+              ? [
+                  '### Terraform Plan Summary',
+                  `- **Format & Style**: \`${{ steps.fmt.outcome }}\``,
+                  `- **Validation**: \`${{ steps.validate.outcome }}\``,
+                  `- **Plan**: \`${{ steps.plan.outcome }}\``,
+                  '',
+                  '<details><summary>Show Plan Output</summary>',
+                  '',
+                  '```hcl',
+                  truncatedPlan,
+                  '```',
+                  '</details>',
+                ].join('\n')
+              : [
+                  '### Terraform Validation Summary',
+                  `- **Format & Style**: \`${{ steps.fmt.outcome }}\``,
+                  `- **Validation**: \`${{ steps.validate.outcome }}\``,
+                  '',
+                  '> Live `terraform plan` skipped because repository variable `AWS_ROLE_ARN` is not configured yet.',
+                ].join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const botComment = comments.find(
+              (c) => c.user.type === 'Bot' && c.body.includes('### Terraform')
+            );
+
+            if (botComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: botComment.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+      - name: Fail if Terraform Plan failed
+        if: github.event_name == 'pull_request' && vars.AWS_ROLE_ARN != '' && steps.plan.outcome == 'failure'
+        run: exit 1
+
+  # ----------------------------------------------------------------------------
+  # 4. Build/Push Container & Terraform Apply on Merge to main
+  # ----------------------------------------------------------------------------
+  terraform-apply:
+    name: Build Push & Terraform Apply
+    runs-on: ubuntu-latest
+    needs: [checkov-iac-scan, trivy-container-scan, terraform-plan]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: production
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Skip apply if AWS_ROLE_ARN is not configured
+        if: vars.AWS_ROLE_ARN == ''
+        run: |
+          echo "AWS_ROLE_ARN repository variable is not set. Skipping live ECR push and terraform apply."
+          echo "Set AWS_ROLE_ARN in Repository Settings -> Secrets and variables -> Actions -> Variables to enable deployment."
+
+      - name: Configure AWS Credentials (OIDC)
+        if: vars.AWS_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        if: vars.AWS_ROLE_ARN != ''
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Terraform Init
+        if: vars.AWS_ROLE_ARN != ''
+        run: terraform init
+
+      - name: Ensure ECR Repository Exists
+        if: vars.AWS_ROLE_ARN != ''
+        run: terraform apply -auto-approve -target=aws_kms_key.main -target=aws_ecr_repository.lambda_app
+
+      - name: Login to Amazon ECR
+        if: vars.AWS_ROLE_ARN != ''
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and Push Lambda Image to ECR
+        if: vars.AWS_ROLE_ARN != ''
+        working-directory: .
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          ECR_REPO=$(terraform -chdir=${{ env.TF_WORKING_DIR }} output -raw ecr_repository_url)
+          docker build -t "${ECR_REPO}:${{ github.sha }}" ./app
+          docker push "${ECR_REPO}:${{ github.sha }}"
+
+      - name: Terraform Apply
+        if: vars.AWS_ROLE_ARN != ''
+        run: terraform apply -auto-approve -input=false -var="image_tag=${{ github.sha }}"

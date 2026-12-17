@@ -1,0 +1,29 @@
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+tfplan
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Security scan outputs
+*.sarif
+checkov-results*
+trivy-results*
+
+# OS
+.DS_Store

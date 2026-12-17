@@ -1,0 +1,8 @@
+aws_region                  = "us-east-1"
+project_name                = "devsecops-demo"
+environment                 = "dev"
+image_tag                   = "latest"
+lambda_memory_size          = 256
+lambda_timeout              = 30
+lambda_reserved_concurrency = 5
+log_retention_days          = 365

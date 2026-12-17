@@ -1,0 +1,11 @@
+directory:
+  - terraform
+framework:
+  - terraform
+compact: true
+quiet: false
+soft-fail: false
+output:
+  - cli
+  - sarif
+output-file-path: console,checkov-results.sarif

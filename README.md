@@ -53,8 +53,9 @@ Both scanners run automatically on every Pull Request and push to `main` in [`.g
 
 ### 1. Checkov — Terraform IaC Scan
 
-- **Command / Action**: `bridgecrewio/checkov-action@v12` (`framework: terraform`, `soft_fail: false`)
+- **Command / Action**: `bridgecrewio/checkov-action@v12` (`framework: terraform`, `soft_fail: false`, Checkov `3.4.15`)
 - **Failure Policy**: Any unskipped security misconfiguration fails the CI job before `terraform plan` or `terraform apply` can run.
+- **Latest Live CI Result**: **`Passed checks: 114, Failed checks: 0, Skipped checks: 9`**
 
 | Category | Enforced Checkov Checks | Status |
 | --- | --- | --- |
@@ -66,7 +67,7 @@ Both scanners run automatically on every Pull Request and push to `main` in [`.g
 | **Lambda & Observability** | `CKV_AWS_50` (X-Ray Tracing), `CKV_AWS_115` (Reserved Concurrency), `CKV_AWS_116` (DLQ), `CKV_AWS_158` (Log Group KMS), `CKV_AWS_173` (Env KMS), `CKV_AWS_338` (365-day Log Retention) | Passed |
 
 <details>
-<summary>Documented Checkov Skips (Non-Applicable Demo Controls)</summary>
+<summary>Documented Checkov Skips (9 Non-Applicable / Resource-Policy Controls)</summary>
 
 | Check ID | Resource | Justification |
 | --- | --- | --- |
@@ -75,18 +76,20 @@ Both scanners run automatically on every Pull Request and push to `main` in [`.g
 | `CKV2_AWS_62` | `aws_s3_bucket.access_logs` | Event notifications not needed on access logs bucket. |
 | `CKV_AWS_117` | `aws_lambda_function.processor` | Lambda only calls AWS APIs (S3/SQS/KMS); no VPC required. |
 | `CKV_AWS_272` | `aws_lambda_function.processor` | AWS Lambda code signing is unsupported for container images. |
+| `CKV_AWS_109`, `CKV_AWS_111`, `CKV_AWS_356` | `aws_iam_policy_document.kms_policy` | AWS KMS resource-based key policies require `resources = ["*"]` to refer to the key itself. |
 
 </details>
 
 ### 2. Trivy — Docker Image Vulnerability Scan
 
-- **Command / Action**: `aquasecurity/trivy-action@0.28.0` (`severity: HIGH,CRITICAL`, `exit-code: 1`, `vuln-type: os,library`)
-- **Base Image**: `public.ecr.aws/lambda/python:3.12` (Amazon Linux 2023 minimal runtime, non-root `USER 10001:10001`)
+- **Command / Action**: `aquasecurity/trivy-action@v0.36.0` (`severity: HIGH,CRITICAL`, `exit-code: 1`, `vuln-type: os,library`, Trivy `v0.70.0`)
+- **Base Image**: `public.ecr.aws/lambda/python:3.12` (Amazon Linux 2023 minimal runtime, patched via `dnf upgrade`, unused `pip`/`setuptools`/`ensurepip`/test suite stripped, non-root `USER 10001:10001`)
 - **Failure Policy**: Build fails immediately (`exit-code: 1`) if any `HIGH` or `CRITICAL` OS or Python library vulnerability is detected.
+- **Latest Live CI Result**: **`0 HIGH, 0 CRITICAL` vulnerabilities** (initially caught and failed CI on `CVE-2025-47273` in `setuptools 70.3.0` and outdated base OS packages, which were remediated in `app/Dockerfile`).
 
-| Scan Target | Severity Gate | Hardening Measures | Result |
+| Scan Target | Severity Gate | Hardening Measures | Live CI Result |
 | --- | --- | --- | --- |
-| `devsecops-demo-processor:<sha>` | `HIGH, CRITICAL` (`exit-code: 1`) | Official AL2023 Lambda base image, pinned `boto3`, upgraded `pip`, `--no-cache-dir`, non-root UID `10001` | Gate Enforced in CI |
+| `devsecops-demo-processor:<sha>` | `HIGH, CRITICAL` (`exit-code: 1`) | Patched AL2023 Lambda base image, pinned `boto3`, stripped `pip`/`setuptools`/`ensurepip`, non-root UID `10001` | **Passed (0 HIGH, 0 CRITICAL)** |
 
 > Live scan logs and SARIF findings are published on every run under **GitHub Actions -> Terraform & Container DevSecOps Pipeline** and **Security -> Code scanning**.
 
